@@ -1,0 +1,155 @@
+name: proof
+on:
+  push:
+    branches: [proof-install-cni-write-errors]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 576e663c8ee1fe557f647d7419ba4ba631ca0de7
+
+jobs:
+  unit:
+    name: unit test, ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [main, fixed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - name: put back main's install-cni-plugin.go (the new test stays)
+        if: matrix.code == 'main'
+        run: |
+          test "$(git rev-parse HEAD~2)" = "$BASE"
+          git checkout "$BASE" -- cli/cmd/install-cni-plugin.go
+          git status --short
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: go version && git log --oneline -3 && sed -n '262,272p' cli/cmd/install-cni-plugin.go
+      - name: go test ./cli/cmd/ -run TestRenderCNIPlugin, twice
+        run: |
+          set +e
+          mkdir -p out
+          for run in 1 2; do
+            go test ./cli/cmd/ -run 'TestRenderCNIPlugin' -v -count=1 -mod=readonly > "out/unit-${{ matrix.code }}-run$run.log" 2>&1
+            echo "exit=$?" | tee -a "out/unit-${{ matrix.code }}-run$run.log"
+            grep -E '^(=== RUN|--- |\s+--- |ok|FAIL|PASS|exit=|\s+install-cni)' "out/unit-${{ matrix.code }}-run$run.log"
+          done
+      - name: the result is the expected one
+        run: |
+          for run in 1 2; do
+            f="out/unit-${{ matrix.code }}-run$run.log"
+            grep -q -- '--- PASS: TestRenderCNIPlugin ' "$f"
+            if [ "${{ matrix.code }}" = main ]; then
+              grep -q -- '--- FAIL: TestRenderCNIPluginWriteError' "$f"
+              grep -q -- '--- FAIL: TestRenderCNIPluginWriteError/manifest' "$f"
+              grep -q -- '--- FAIL: TestRenderCNIPluginWriteError/separator' "$f"
+              grep -q '^exit=1$' "$f"
+            else
+              grep -q -- '--- PASS: TestRenderCNIPluginWriteError ' "$f"
+              grep -q -- '--- PASS: TestRenderCNIPluginWriteError/manifest' "$f"
+              grep -q -- '--- PASS: TestRenderCNIPluginWriteError/separator' "$f"
+              grep -q '^exit=0$' "$f"
+            fi
+          done
+      - name: whole package with -race (fixed only)
+        if: matrix.code == 'fixed'
+        run: |
+          set +e
+          go test -race -mod=readonly -count=1 ./cli/cmd/ > out/unit-fixed-package.log 2>&1; echo "exit=$?" | tee -a out/unit-fixed-package.log
+          tail -n 5 out/unit-fixed-package.log
+          grep -q '^exit=0$' out/unit-fixed-package.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: unit-${{ matrix.code }}
+          path: out/
+
+  cli:
+    name: real command, ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [main, fixed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - name: put back main's install-cni-plugin.go
+        if: matrix.code == 'main'
+        run: |
+          test "$(git rev-parse HEAD~2)" = "$BASE"
+          git checkout "$BASE" -- cli/cmd/install-cni-plugin.go
+          git status --short
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - name: build the CLI (the go build line of bin/build-cli-bin, with one fixed version string for both builds)
+        run: |
+          GO111MODULE=on CGO_ENABLED=0 go build -o target/linkerd -tags prod -mod=readonly \
+            -ldflags "-s -w -X github.com/linkerd/linkerd2/pkg/version.Version=proof-0" ./cli
+          ls -l target/linkerd
+      - name: cases, twice
+        run: |
+          set +e
+          mkdir -p out
+          for run in 1 2; do
+            bash .github/proof/cases.sh "$PWD/target/linkerd" "out/${{ matrix.code }}-run$run" > "out/cases-${{ matrix.code }}-run$run.txt" 2>&1
+            cat "out/cases-${{ matrix.code }}-run$run.txt"
+          done
+          # Cases 1 to 6 are install-cni and must repeat exactly. Case 7 (the sister commands) makes new certificates on every run, so its sizes differ.
+          for run in 1 2; do sed '/^## 7 /,$d' "out/cases-${{ matrix.code }}-run$run.txt" > "out/install-cni-${{ matrix.code }}-run$run.txt"; done
+          diff "out/install-cni-${{ matrix.code }}-run1.txt" "out/install-cni-${{ matrix.code }}-run2.txt" && echo "install-cni cases: run 1 and run 2 are identical"
+      - name: the result is the expected one
+        run: |
+          for run in 1 2; do
+            f="out/install-cni-${{ matrix.code }}-run$run.txt"
+            test "$(grep -A1 '^## 1 ' "$f" | tail -n 1)" = "exit=0"
+            if [ "${{ matrix.code }}" = main ]; then want=0; else want=1; fi
+            for c in 2 3 4; do
+              test "$(grep -A1 "^## $c " "$f" | tail -n 1)" = "exit=$want"
+            done
+          done
+          echo "as expected: control exits 0; /dev/full, 4 KiB disk and full disk exit $want"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: cli-${{ matrix.code }}
+          path: out/
+
+  lint:
+    name: upstream go-lint and go-format on the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: ghcr.io/linkerd/dev:v55-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$PWD"
+      - run: just go-fmt
+      - run: git diff --exit-code
+      - run: just go-lint --verbose --timeout=10m
+
+  go-test:
+    name: upstream go-test (all packages) on the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: ghcr.io/linkerd/dev:v55-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$PWD"
+      - run: just go-fetch
+      - run: just go-test
