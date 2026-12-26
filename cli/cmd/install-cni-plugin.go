@@ -262,8 +262,11 @@ func renderCNIPlugin(w io.Writer, valOpts values.Options, config *cniPluginOptio
 	if err != nil {
 		return err
 	}
-	w.Write(buf.Bytes())
-	w.Write([]byte("---\n"))
+	_, err = w.Write(buf.Bytes())
+	if err != nil {
+		return err
+	}
 
-	return nil
+	_, err = w.Write([]byte("---\n"))
+	return err
 }

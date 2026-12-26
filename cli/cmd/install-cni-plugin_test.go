@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -107,6 +108,48 @@ func TestRenderCNIPlugin(t *testing.T) {
 			}
 			if err = testDataDiffer.DiffTestYAML(tc.goldenFileName, buf.String()); err != nil {
 				t.Error(err)
+			}
+		})
+	}
+}
+
+// failingWriter accepts the given number of writes and fails all later ones.
+type failingWriter struct {
+	writes int
+	err    error
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.writes == 0 {
+		return 0, w.err
+	}
+	w.writes--
+	return len(p), nil
+}
+
+func TestRenderCNIPluginWriteError(t *testing.T) {
+	options, err := newCNIInstallOptionsWithDefaults()
+	if err != nil {
+		t.Fatalf("Unexpected error from newCNIInstallOptionsWithDefaults(): %v", err)
+	}
+
+	expectedErr := errors.New("no space left on device")
+
+	testCases := []struct {
+		name   string
+		writes int
+	}{
+		{"manifest", 0},
+		{"separator", 1},
+	}
+
+	for _, tc := range testCases {
+		tc := tc // pin
+		t.Run(tc.name, func(t *testing.T) {
+			w := &failingWriter{writes: tc.writes, err: expectedErr}
+			err := renderCNIPlugin(w, values.Options{}, options)
+			if !errors.Is(err, expectedErr) {
+				t.Fatalf("Expected error %q, got: %v", expectedErr, err)
 			}
 		})
 	}
