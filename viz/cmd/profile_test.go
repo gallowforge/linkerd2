@@ -2,12 +2,14 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	sp "github.com/linkerd/linkerd2/controller/gen/apis/serviceprofile/v1alpha2"
+	pkgcmd "github.com/linkerd/linkerd2/pkg/cmd"
 	"github.com/linkerd/linkerd2/pkg/k8s"
 	"github.com/linkerd/linkerd2/pkg/profiles"
 	"github.com/linkerd/linkerd2/pkg/protohttp"
@@ -130,5 +132,34 @@ func TestTapToServiceProfile(t *testing.T) {
 	err = profiles.ServiceProfileYamlEquals(actualServiceProfile, expectedServiceProfile)
 	if err != nil {
 		t.Fatalf("ServiceProfiles are not equal: %v", err)
+	}
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write([]byte) (int, error) {
+	return 0, w.err
+}
+
+func TestRenderTapOutputProfileWriteError(t *testing.T) {
+	kubeAPI, err := k8s.NewFakeAPI()
+	if err != nil {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+	// A tap that ends without events gives a profile with no routes.
+	ts := httptest.NewServer(http.HandlerFunc(
+		func(_ http.ResponseWriter, _ *http.Request) {}),
+	)
+	defer ts.Close()
+	kubeAPI.Config.Host = ts.URL
+
+	expectedErr := errors.New("no space left on device")
+	w := failingWriter{err: expectedErr}
+
+	err = renderTapOutputProfile(context.Background(), kubeAPI, "deploy/service-name", "service-namespace", "service-name", "service-cluster.local", 5*time.Second, 20, pkgcmd.YamlOutput, w)
+	if !errors.Is(err, expectedErr) {
+		t.Fatalf("Expected error %q, got: %v", expectedErr, err)
 	}
 }
