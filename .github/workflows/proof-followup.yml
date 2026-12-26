@@ -1,0 +1,179 @@
+name: proof-followup
+on:
+  push:
+    branches: [proof-link-gen-viz-profile-write-errors]
+
+permissions:
+  contents: read
+
+env:
+  BASE: 576e663c8ee1fe557f647d7419ba4ba631ca0de7
+  FILES: viz/cmd/profile.go multicluster/cmd/link.go multicluster/cmd/link-gen.go
+
+jobs:
+  unit:
+    name: unit test, ${{ matrix.code }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [main, fixed]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - name: put back main's three files (the new test stays)
+        if: matrix.code == 'main'
+        run: |
+          test "$(git rev-parse HEAD~2)" = "$BASE"
+          git checkout "$BASE" -- $FILES
+          git status --short
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: go version && git log --oneline -3
+      - name: go test ./viz/cmd/ for the profile tests, twice
+        run: |
+          set +e
+          mkdir -p out
+          for run in 1 2; do
+            go test ./viz/cmd/ -run 'TestTapToServiceProfile|TestRenderTapOutputProfileWriteError' -v -count=1 -mod=readonly > "out/unit-${{ matrix.code }}-run$run.log" 2>&1
+            echo "exit=$?" | tee -a "out/unit-${{ matrix.code }}-run$run.log"
+            grep -E '^(=== RUN|--- |\s+--- |ok|FAIL|PASS|exit=|\s+profile_test)' "out/unit-${{ matrix.code }}-run$run.log"
+          done
+      - name: the result is the expected one
+        run: |
+          for run in 1 2; do
+            f="out/unit-${{ matrix.code }}-run$run.log"
+            grep -q -- '--- PASS: TestTapToServiceProfile ' "$f"
+            if [ "${{ matrix.code }}" = main ]; then
+              grep -q -- '--- FAIL: TestRenderTapOutputProfileWriteError ' "$f"
+              grep -q '^exit=1$' "$f"
+            else
+              grep -q -- '--- PASS: TestRenderTapOutputProfileWriteError ' "$f"
+              grep -q '^exit=0$' "$f"
+            fi
+          done
+      - name: both packages with -race (fixed only)
+        if: matrix.code == 'fixed'
+        run: |
+          set +e
+          go test -race -mod=readonly -count=1 ./viz/cmd/ ./multicluster/cmd/ > out/unit-fixed-packages.log 2>&1; echo "exit=$?" | tee -a out/unit-fixed-packages.log
+          tail -n 5 out/unit-fixed-packages.log
+          grep -q '^exit=0$' out/unit-fixed-packages.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: unit-${{ matrix.code }}
+          path: out/
+
+  cluster:
+    name: real commands against one kind cluster, main and fixed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 3
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - name: build the fixed CLI (the go build line of bin/build-cli-bin, one fixed version string)
+        run: |
+          GO111MODULE=on CGO_ENABLED=0 go build -o target/linkerd-fixed -tags prod -mod=readonly \
+            -ldflags "-s -w -X github.com/linkerd/linkerd2/pkg/version.Version=proof-0" ./cli
+      - name: put back main's three files and build the main CLI
+        run: |
+          test "$(git rev-parse HEAD~2)" = "$BASE"
+          git checkout "$BASE" -- $FILES
+          git status --short
+          GO111MODULE=on CGO_ENABLED=0 go build -o target/linkerd-main -tags prod -mod=readonly \
+            -ldflags "-s -w -X github.com/linkerd/linkerd2/pkg/version.Version=proof-0" ./cli
+          ls -l target/
+          sha256sum target/linkerd-main target/linkerd-fixed
+      - name: a kind cluster with the objects the commands read
+        run: |
+          kind version
+          kind create cluster --wait 120s
+          L=$PWD/target/linkerd-main
+          # Only the objects matter (linkerd-config, the service account and its token); no pod has to start.
+          "$L" install --crds --ignore-cluster 2> /dev/null | kubectl apply -f - > /dev/null || echo "apply of the CRDs returned non-zero"
+          "$L" install --ignore-cluster | kubectl apply -f - > /dev/null || echo "apply of the control plane returned non-zero"
+          "$L" multicluster install --ignore-cluster | kubectl apply -f - > /dev/null || echo "apply of multicluster returned non-zero"
+          kubectl -n linkerd get configmap linkerd-config -o name
+          kubectl -n linkerd-multicluster get serviceaccount,secret -o name
+          for i in $(seq 1 30); do
+            n=$(kubectl -n linkerd-multicluster get secret linkerd-service-mirror-remote-access-default-token -o jsonpath='{.data.token}' | wc -c)
+            [ "$n" -gt 0 ] && break
+            sleep 2
+          done
+          echo "token bytes (base64): $n"
+      - name: cases, main and fixed, twice each
+        run: |
+          set +e
+          mkdir -p out
+          for code in main fixed; do
+            for run in 1 2; do
+              bash .github/proof/cases-cluster.sh "$PWD/target/linkerd-$code" "$RUNNER_TEMP/scratch-$code-$run" > "out/cases-$code-run$run.txt" 2>&1
+              cat "out/cases-$code-run$run.txt"
+            done
+            diff "out/cases-$code-run1.txt" "out/cases-$code-run2.txt" && echo "$code: run 1 and run 2 are identical"
+          done
+      - name: the result is the expected one
+        run: |
+          for code in main fixed; do
+            if [ "$code" = main ]; then want=0; else want=1; fi
+            for run in 1 2; do
+              f="out/cases-$code-run$run.txt"
+              for name in link-gen link-gen-json link; do
+                test "$(grep -A1 "^## $name 1 " "$f" | tail -n 1)" = "exit=0"
+                for c in 2 3 4; do
+                  test "$(grep -A1 "^## $name $c " "$f" | tail -n 1)" = "exit=$want"
+                done
+              done
+            done
+          done
+          # the complete manifests of main and fixed are the same bytes
+          for name in link-gen link-gen-json link; do
+            a=$(grep -A2 "^## $name 1 " out/cases-main-run1.txt | tail -n 1)
+            b=$(grep -A2 "^## $name 1 " out/cases-fixed-run1.txt | tail -n 1)
+            echo "$name main:  $a"
+            echo "$name fixed: $b"
+            test "$a" = "$b"
+          done
+          echo "as expected"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: cluster
+          path: out/
+
+  lint:
+    name: upstream go-lint and go-format on the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    container: ghcr.io/linkerd/dev:v55-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$PWD"
+      - run: just go-fmt
+      - run: git diff --exit-code
+      - run: just go-lint --verbose --timeout=10m
+
+  go-test:
+    name: upstream go-test (all packages) on the fix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: ghcr.io/linkerd/dev:v55-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.mod
+      - run: git config --global --add safe.directory "$PWD"
+      - run: just go-fetch
+      - run: just go-test
