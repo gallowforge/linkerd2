@@ -182,8 +182,8 @@ func renderTapOutputProfile(ctx context.Context, k8sAPI *k8s.KubernetesAPI, tapR
 	if err != nil {
 		return fmt.Errorf("Error writing Service Profile: %w", err)
 	}
-	w.Write(output)
-	return nil
+	_, err = w.Write(output)
+	return err
 }
 
 func tapToServiceProfile(ctx context.Context, k8sAPI *k8s.KubernetesAPI, tapReq *pb.TapByResourceRequest, namespace, name, clusterDomain string, tapDuration time.Duration, routeLimit int) (sp.ServiceProfile, error) {

@@ -363,14 +363,14 @@ A full list of configurable values can be found at https://github.com/linkerd/li
 			if opts.output == "json" {
 				separator = []byte("\n")
 			}
-			stdout.Write(credsOut)
-			stdout.Write(separator)
-			stdout.Write(destinationCredsOut)
-			stdout.Write(separator)
-			stdout.Write(linkOut)
-			stdout.Write(separator)
-			stdout.Write(serviceMirrorOut)
-			stdout.Write(separator)
+			for _, manifest := range [][]byte{credsOut, destinationCredsOut, linkOut, serviceMirrorOut} {
+				if _, err := stdout.Write(manifest); err != nil {
+					return err
+				}
+				if _, err := stdout.Write(separator); err != nil {
+					return err
+				}
+			}
 
 			return nil
 		},

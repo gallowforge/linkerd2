@@ -106,12 +106,14 @@ each cluster and applied to the other.`,
 			if opts.output == "json" {
 				separator = []byte("\n")
 			}
-			stdout.Write(creds)
-			stdout.Write(separator)
-			stdout.Write(destinationCreds)
-			stdout.Write(separator)
-			stdout.Write(link)
-			stdout.Write(separator)
+			for _, manifest := range [][]byte{creds, destinationCreds, link} {
+				if _, err := stdout.Write(manifest); err != nil {
+					return err
+				}
+				if _, err := stdout.Write(separator); err != nil {
+					return err
+				}
+			}
 
 			return nil
 		},
